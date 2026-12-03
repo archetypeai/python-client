@@ -9,7 +9,7 @@ from archetypeai._files import FilesApi
 from archetypeai._lens import LensApi
 from archetypeai._projects import ProjectsApi
 
-_VERSION = "26.11.11.0"
+_VERSION = "26.12.03.0"
 
 
 class ArchetypeAI(ApiBase):

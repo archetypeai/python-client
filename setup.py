@@ -24,7 +24,7 @@ setup(
         "typing-extensions>=4.15.0,<5",
         "requests>=2.31.0,<3",
         "requests-toolbelt==1.0.0",
-        "websockets>=12.0,<16",
+        "websockets>=15.0,<16",
         "websocket-client>=1.8.0,<2",
         "httpx>=0.28.1,<0.29",
         "httpx-sse>=0.4.3,<0.5",

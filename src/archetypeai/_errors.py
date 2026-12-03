@@ -1,7 +1,9 @@
 
 class ApiError(Exception):
-    def __init__(self, api_error):
+    def __init__(self, api_error, status_code=None):
         super().__init__(api_error)
+        # The HTTP status code, when known.
+        self.status_code = status_code
         if isinstance(api_error, dict) and "errors" in api_error:
             self.errors = api_error["errors"]
         else:

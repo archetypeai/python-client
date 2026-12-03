@@ -117,6 +117,7 @@ class ApiBase:
             '.csv': 'text/csv',
             '.txt': 'text/plain',
             '.text': 'text/plain',
+            '.parquet': 'application/vnd.apache.parquet',
         }
         if file_ext in file_ext_mapper:
             return file_ext_mapper[file_ext]

@@ -1,8 +1,9 @@
+import json
 from unittest import mock
 
 import pytest
 
-from archetypeai import ArchetypeAI
+from archetypeai import ArchetypeAI, columnar_records, detection_request
 from archetypeai._errors import ApiError
 
 
@@ -42,6 +43,14 @@ def test_client_endpoints_under_api_root(api, subpath, expected):
     client = ArchetypeAI("fake_api_key", api_endpoint="https://platform.example.com/api")
     module = client._lens if api == "lens" else getattr(client, api)
     assert module._get_endpoint(module.api_endpoint, subpath) == expected
+
+
+def test_get_file_type_parquet():
+    files = ArchetypeAI("fake_api_key").files.local
+    assert files.get_file_type("data.parquet") == "application/vnd.apache.parquet"
+    assert files.get_file_type("DATA.PARQUET") == "application/vnd.apache.parquet"
+    with pytest.raises(ValueError, match="Unsupported file type: .bin"):
+        files.get_file_type("x.bin")
 
 
 def test_client_lens_deprecated():
@@ -251,6 +260,17 @@ def test_sessions_create_serving_sends_no_connectors():
     post.assert_called_once_with("https://platform.example.com/api/agents/sessions", {"deployment_id": "dpl_1"})
 
 
+def test_sessions_create_sends_transport_only_when_given():
+    sessions = _agents_client().agents.sessions
+    with mock.patch.object(sessions, "post_json", return_value={"id": "ses_1"}) as post:
+        sessions.create("dpl_1", transport="stream")
+        sessions.create("dpl_1")
+    assert [call.args[1] for call in post.call_args_list] == [
+        {"deployment_id": "dpl_1", "transport": "stream"},
+        {"deployment_id": "dpl_1"},
+    ]
+
+
 def test_sessions_wait_until_running_stops_on_running_and_failed():
     sessions = _agents_client().agents.sessions
     for final in ("running", "failed"):
@@ -320,3 +340,160 @@ def test_sessions_query_does_not_retry_timeout():
     with mock.patch("archetypeai._agents.requests.post", return_value=timeout) as post, pytest.raises(ApiError):
         sessions.query("ses_1", {})
     assert post.call_count == 1
+
+
+def _window() -> dict:
+    return {
+        "format": "columnar",
+        "schema": {
+            "timestamp": {"name": "timestamp", "ty": "epoch_ms"},
+            "variates": [{"name": "airflow", "dtype": "f32"}],
+        },
+        "timestamps": [0, 1000],
+        "data": {"airflow": [2.0, 1.0]},
+    }
+
+
+def _captured_detection() -> dict:
+    """A detection document as a capture agent writes it."""
+    return {
+        "id": "data-7@0",
+        "origin": {"input": "direct_query", "request_id": "data-7", "start": 0, "end": 1000},
+        "detection": {"predicted_state": "filter_restriction", "confidence": 0.82, "window": _window()},
+        "context": {
+            "state_definitions": {
+                "normal": {"definition": "the fan delivers its air"},
+                "filter_restriction": {"definition": "the air path is restricted"},
+            },
+            "references": {"normal": _window()},
+            "background_state": "normal",
+        },
+    }
+
+
+def _interpret_body(**settings) -> dict:
+    sessions = _agents_client().agents.sessions
+    with mock.patch("archetypeai._agents.requests.post", return_value=_response(200, {"status": "completed"})) as post:
+        assert sessions.interpret("ses_1", _captured_detection(), **settings) == {"status": "completed"}
+    assert post.call_args.args[0] == "https://platform.example.com/api/agents/sessions/ses_1/query"
+    return json.loads(post.call_args.kwargs["data"])
+
+
+def test_sessions_interpret_wraps_the_request_document():
+    assert _interpret_body() == {"request": _captured_detection()}
+
+
+def test_sessions_interpret_sends_only_given_settings():
+    body = _interpret_body(max_new_tokens=256, temperature=0.0)
+    assert body == {"request": _captured_detection(), "max_new_tokens": 256, "temperature": 0.0}
+    body = _interpret_body(max_wait_time_sec=20.0)
+    assert body == {"request": _captured_detection(), "max_wait_time_sec": 20.0}
+
+
+def test_sessions_interpret_forwards_a_captured_detection_unchanged():
+    document = _captured_detection()
+    assert _interpret_body()["request"] == document
+    assert document == _captured_detection()
+
+
+def test_sessions_interpret_retries_a_busy_agent():
+    sessions = _agents_client().agents.sessions
+    responses = [_response(429, {}), _response(200, {"status": "completed"})]
+    with (
+        mock.patch("archetypeai._agents.requests.post", side_effect=responses) as post,
+        mock.patch("archetypeai._agents.time.sleep"),
+    ):
+        assert sessions.interpret("ses_1", _captured_detection())["status"] == "completed"
+    assert post.call_count == 2
+    with (
+        mock.patch("archetypeai._agents.requests.post", return_value=_response(400, {"errors": [{"code": "x"}]})),
+        pytest.raises(ApiError),
+    ):
+        sessions.interpret("ses_1", _captured_detection())
+
+
+def test_columnar_records_builds_the_columnar_format():
+    records = columnar_records([0, 1000, 2000], {"speed": [1.0, 1.0, 1.0], "airflow": [2, 1, 0.5]})
+    assert records == {
+        "format": "columnar",
+        "schema": {
+            "timestamp": {"name": "timestamp", "ty": "epoch_ms"},
+            "variates": [{"name": "speed", "dtype": "f32"}, {"name": "airflow", "dtype": "f32"}],
+        },
+        "timestamps": [0, 1000, 2000],
+        "data": {"speed": [1.0, 1.0, 1.0], "airflow": [2.0, 1.0, 0.5]},
+    }
+    plain = columnar_records([0, 1], {"x": [0.0, 1.0]}, timestamp_type="plain", timestamp_name="step")
+    assert plain["schema"]["timestamp"] == {"name": "step", "ty": "plain"}
+
+
+def test_columnar_records_encodes_non_finite_values():
+    records = columnar_records(
+        [0, 1, 2, 3], {"x": [float("nan"), float("inf"), float("-inf"), None]}, timestamp_type="plain"
+    )
+    assert records["data"] == {"x": [None, "inf", "-inf", None]}
+    # The body interpret posts stays valid JSON.
+    json.dumps(records, allow_nan=False)
+
+
+def test_columnar_records_refuses_ragged_channels():
+    with pytest.raises(ValueError, match="airflow"):
+        columnar_records([0, 1000], {"speed": [1.0, 1.0], "airflow": [2.0]})
+    with pytest.raises(ValueError):
+        columnar_records([0, 1000], {})
+
+
+def test_detection_request_builds_a_minimal_document():
+    document = detection_request(
+        "filter_restriction",
+        _window(),
+        {"normal": "the fan delivers its air", "filter_restriction": "the air path is restricted"},
+    )
+    assert document == {
+        "detection": {"predicted_state": "filter_restriction", "window": _window()},
+        "context": {
+            "state_definitions": {
+                "normal": {"definition": "the fan delivers its air"},
+                "filter_restriction": {"definition": "the air path is restricted"},
+            }
+        },
+    }
+
+
+def test_detection_request_includes_optional_fields():
+    document = detection_request(
+        "filter_restriction",
+        _window(),
+        {
+            "normal": {"definition": "the fan delivers its air"},
+            "filter_restriction": {"definition": "the air path is restricted", "label": "Filter restriction"},
+        },
+        confidence=0.82,
+        evidence_timestamps=[1000],
+        contributing_channels=["airflow"],
+        references={"normal": _window()},
+        background_state="normal",
+        sensor_metadata={"airflow": {"measures": "discharge airflow", "units": "CFM"}},
+        id="data-7@0",
+        origin={"input": "direct_query"},
+    )
+    assert document == {
+        "id": "data-7@0",
+        "origin": {"input": "direct_query"},
+        "detection": {
+            "predicted_state": "filter_restriction",
+            "confidence": 0.82,
+            "window": _window(),
+            "evidence_timestamps": [1000],
+            "contributing_channels": ["airflow"],
+        },
+        "context": {
+            "sensor_metadata": {"airflow": {"measures": "discharge airflow", "units": "CFM"}},
+            "state_definitions": {
+                "normal": {"definition": "the fan delivers its air"},
+                "filter_restriction": {"definition": "the air path is restricted", "label": "Filter restriction"},
+            },
+            "references": {"normal": _window()},
+            "background_state": "normal",
+        },
+    }
