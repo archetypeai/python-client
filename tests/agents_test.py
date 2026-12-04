@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import csv
 import gzip
+import json
 import shutil
 import uuid
 from pathlib import Path
 
 import pytest
 
-from archetypeai import ArchetypeAI, pformat
+from archetypeai import ArchetypeAI, columnar_records, detection_request, pformat
 
 EXAMPLE_DATA_DIR = Path(__file__).resolve().parent.parent / "example_data"
 OSM_SENSOR_LOG = EXAMPLE_DATA_DIR / "osm_quick_start_volve_f14_log.csv"
@@ -42,6 +43,12 @@ MGA_BLUEPRINT_KEY = "mga"
 TVA_BLUEPRINT_KEY = "tva"
 # Rows of the OSM sensor log sent in one serving query.
 ROWS_PER_QUERY = 200
+
+# Canonical Omega encoder blueprint, its window values for the test, and Omega's output size per channel.
+OMEGA_EMBEDDINGS_BLUEPRINT_KEY = "omega-embeddings"
+OMEGA_WINDOW_SIZE = 1024
+OMEGA_STEP_SIZE = 512
+OMEGA_EMBEDDING_DIM = 768
 
 
 def copy_into(client: ArchetypeAI, project_id: str, blueprint_key: str, overrides: dict | None = None) -> str:
@@ -77,7 +84,9 @@ def delete_run(client: ArchetypeAI, session_id: str | None, deployment_id: str |
     client.agents.packages.delete(package_id)
 
 
-@pytest.mark.parametrize("blueprint_key", [MGA_BLUEPRINT_KEY, TVA_BLUEPRINT_KEY, *DEMO_LOGS])
+@pytest.mark.parametrize(
+    "blueprint_key", [MGA_BLUEPRINT_KEY, TVA_BLUEPRINT_KEY, OMEGA_EMBEDDINGS_BLUEPRINT_KEY, *DEMO_LOGS]
+)
 def test_canonical_blueprint_visible(client: ArchetypeAI, blueprint_key: str):
     blueprint = client.agents.blueprints.get(blueprint_key)
     assert blueprint.get("blueprint_key") == blueprint_key, pformat(blueprint)
@@ -140,6 +149,53 @@ def test_demo_batch_session_end_to_end(
         delete_run(client, session_id, deployment_id, package_id)
 
 
+def test_omega_embeddings_batch_session_end_to_end(
+    client: ArchetypeAI, project: str, uploaded_files: list[str], tmp_path: Path
+):
+    """Omega encoder flow: run omega-embeddings as batch, then read one 768-value embedding per channel per window."""
+    overrides = {"values": {"window_size": OMEGA_WINDOW_SIZE, "step_size": OMEGA_STEP_SIZE}}
+    blueprint_id = copy_into(client, project, OMEGA_EMBEDDINGS_BLUEPRINT_KEY, overrides)
+    package_id = build_package(client, blueprint_id, f"omega_embeddings_test_package_{uuid.uuid4().hex[:8]}")
+    file_id = require(client.files.local.upload(OSM_SENSOR_LOG), "file_id")
+    uploaded_files.append(file_id)
+    with OSM_SENSOR_LOG.open() as f:
+        reader = csv.reader(f)
+        data_columns = next(reader)[1:]
+        num_rows = sum(1 for _ in reader)
+
+    deployment_id = session_id = None
+    try:
+        deployment_id = require(client.agents.deployments.create(package_id, kind="batch"), "id")
+        deployment = client.agents.deployments.wait_until_ready(deployment_id, timeout_sec=300.0)
+        assert deployment.get("status") == "ready", pformat(deployment)
+
+        session_id = require(client.agents.sessions.create(deployment_id, source=[file_id]), "id")
+        session = client.agents.sessions.wait_until_done(session_id, timeout_sec=MAX_AGENT_RUN_TIME_SEC)
+        if session.get("status") != "completed":
+            events = client.agents.sessions.get_events(session_id)
+            pytest.fail(f"Session {session_id} finished with status {session.get('status')}: {pformat(events)}")
+
+        results = client.agents.sessions.get_results(session_id).get("data", [])
+        assert len(results) == 1, f"Expected one result file: {pformat(results)}"
+        filename = require(require(results[0], "data"), "filename")
+        uploaded_files.append(filename)
+        local = tmp_path / "embeddings.jsonl"
+        assert client.files.local.download(filename, str(local)), f"Could not download result {filename}"
+        windows = [json.loads(line) for line in local.read_text().splitlines() if line.strip()]
+
+        # The window never pads a partial tail, so only full windows are emitted.
+        expected_windows = (num_rows - OMEGA_WINDOW_SIZE) // OMEGA_STEP_SIZE + 1
+        assert len(windows) == expected_windows, f"Expected {expected_windows} windows, got {len(windows)}"
+        for index, window in enumerate(windows):
+            assert "start_timestamp" in window and "finish_timestamp" in window, f"Window {index}: {list(window)}"
+            for column in data_columns:
+                embedding = window.get(column)
+                assert isinstance(embedding, list), f"Window {index} has no embedding for {column}: {list(window)}"
+                assert len(embedding) == OMEGA_EMBEDDING_DIM, f"Window {index} {column}: {len(embedding)} values"
+    finally:
+        delete_run(client, session_id, deployment_id, package_id)
+
+
 def test_osm_serving_session_query(client: ArchetypeAI, project: str):
     """OSM serving flow: deploy the demo blueprint as serving, open a session, and query it."""
     blueprint_id = copy_into(client, project, OSM_DEMO_BLUEPRINT_KEY)
@@ -162,5 +218,51 @@ def test_osm_serving_session_query(client: ArchetypeAI, project: str):
         answer = client.agents.sessions.query(session_id, payload)
         assert answer.get("status") == "completed", pformat(answer)
         assert "response" in answer, pformat(answer)
+    finally:
+        delete_run(client, session_id, deployment_id, package_id)
+
+
+INTERPRETATION_BLUEPRINT_KEY = "interpretation-agent"
+
+
+def test_interpretation_serving_session_interprets_a_detection(client: ArchetypeAI, project: str):
+    """Interpretation flow: deploy the interpretation agent as serving and interpret one detection."""
+    canonical = client.agents.blueprints.list(key=INTERPRETATION_BLUEPRINT_KEY, canonical_only=True)
+    if not canonical.get("data"):
+        pytest.skip(f"The {INTERPRETATION_BLUEPRINT_KEY} blueprint is not available in this environment")
+    blueprint_id = copy_into(client, project, INTERPRETATION_BLUEPRINT_KEY)
+    package_id = build_package(client, blueprint_id, f"interpretation_test_package_{uuid.uuid4().hex[:8]}")
+
+    deployment_id = session_id = None
+    try:
+        deployment_id = require(client.agents.deployments.create(package_id, kind="serving"), "id")
+        deployment = client.agents.deployments.wait_until_ready(deployment_id, timeout_sec=300.0)
+        assert deployment.get("status") == "ready", pformat(deployment)
+
+        session_id = require(client.agents.sessions.create(deployment_id), "id")
+        session = client.agents.sessions.wait_until_running(session_id, timeout_sec=300.0)
+        assert session.get("status") == "running", pformat(session)
+
+        with OSM_SENSOR_LOG.open() as f:
+            reader = csv.reader(f)
+            header = next(reader)
+            rows = [row for _, row in zip(range(ROWS_PER_QUERY), reader)]
+        channel_names = header[1:4]
+        timestamps = [index * 1000 for index in range(len(rows))]
+        channels = {name: [float(row[1 + column]) for row in rows] for column, name in enumerate(channel_names)}
+        window = columnar_records(timestamps, channels)
+        request = detection_request(
+            "anomalous",
+            window,
+            {"normal": "the drilling runs as usual", "anomalous": "the drilling departs from its usual pattern"},
+            references={"normal": window},
+            background_state="normal",
+            id="interpretation-test",
+        )
+        answer = client.agents.sessions.interpret(session_id, request, max_new_tokens=128)
+        assert answer.get("status") == "completed", pformat(answer)
+        data = answer.get("response", {}).get("data", {})
+        assert data.get("id") == "interpretation-test", pformat(answer)
+        assert data.get("text"), pformat(answer)
     finally:
         delete_run(client, session_id, deployment_id, package_id)

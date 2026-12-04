@@ -44,16 +44,53 @@ def get_or_copy_blueprint(
 
     Only a blueprint in a project can be packaged and deployed, so a platform
     blueprint is copied into the project first. overrides apply to a new copy only.
+    A copy of an older version of reference is replaced by a copy of the current one.
     """
     try:
-        return require(client.agents.blueprints.get(blueprint_key, project_id=project_id), "id")
+        existing = client.agents.blueprints.get(blueprint_key, project_id=project_id)
     except ApiError:
+        existing = None
+    replaced = existing is not None and _delete_if_stale(client, existing, project_id, reference, blueprint_key)
+    if existing is not None and not replaced:
+        return require(existing, "id")
+    try:
         copy = client.agents.blueprints.copy(
             reference, project_id=project_id, blueprint_key=blueprint_key, overrides=overrides
         )
-        blueprint_id = require(copy, "id")
-        logging.info(f"Copied {reference} into the project as {blueprint_key}: {blueprint_id}")
-        return blueprint_id
+    except ApiError:
+        if replaced:
+            logging.error(f"Could not copy the current {reference}; the stale {blueprint_key} was deleted")
+        raise
+    blueprint_id = require(copy, "id")
+    logging.info(f"Copied {reference} into the project as {blueprint_key}: {blueprint_id}")
+    return blueprint_id
+
+
+def _delete_if_stale(client: ArchetypeAI, existing: dict, project_id: str, reference: str, blueprint_key: str) -> bool:
+    """Deletes existing if it was copied from a version of reference that is no longer current; returns True if so.
+
+    A blueprint registered under blueprint_key by hand has no copy source and is kept.
+    A stale copy that a package still holds cannot be deleted, so it is kept as well,
+    and so is a copy whose reference cannot be looked up.
+    """
+    source = existing.get("source") or {}
+    if source.get("kind") != "copy":
+        return False
+    try:
+        current_id = require(client.agents.blueprints.get(reference), "id")
+    except ApiError as error:
+        logging.warning(f"Keeping {blueprint_key}: could not look up {reference}: {error}")
+        return False
+    if source.get("blueprint_id") == current_id:
+        return False
+    stale_id = require(existing, "id")
+    try:
+        client.agents.blueprints.delete(stale_id, project_id=project_id)
+    except ApiError as error:
+        logging.warning(f"Keeping {blueprint_key} ({stale_id}), copied from an older {reference}: {error}")
+        return False
+    logging.info(f"Deleted {blueprint_key} ({stale_id}), copied from an older {reference}")
+    return True
 
 
 def build_package(client: ArchetypeAI, blueprint_id: str, name: str) -> str:

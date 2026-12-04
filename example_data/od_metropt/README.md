@@ -1,9 +1,9 @@
 # OD example data (metro train air compressor)
 
-Input for `examples/agents/agent_od.py`: three weeks of the air-production unit of one
-Porto metro train, from 2020-07-01 to 2020-07-21. The file has no labels. The
-operator's maintenance reports list one air leak in it, on 2020-07-15 from 14:30 to
-19:00.
+Input for `examples/agents/agent_od.py` and `examples/agents/agent_interpretation.py`:
+three weeks of the air-production unit of one Porto metro train, from 2020-07-01 to
+2020-07-21. The file has no labels. The operator's maintenance reports list one air leak
+in it, on 2020-07-15 from 14:30 to 19:00.
 
 | file | content |
 |---|---|

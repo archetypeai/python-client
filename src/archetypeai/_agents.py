@@ -11,6 +11,7 @@ import requests
 from archetypeai._base import ApiBase
 from archetypeai._common import DEFAULT_CLIENT, safely_extract_response_data
 from archetypeai._errors import ApiError
+from archetypeai._session_stream import SessionStream, open_session_stream
 
 # Statuses where a session, eval or optimization has finished and will not change state again.
 TERMINAL_AGENT_STATUSES = ("completed", "failed", "cancelled")
@@ -30,6 +31,8 @@ PackageSort = Literal["created_at", "last_run_at", "name"]
 SortOrder = Literal["asc", "desc"]
 # How a deployment runs its sessions.
 DeploymentKind = Literal["batch", "serving"]
+# How a serving session is reached: one request at a time, or over a WebSocket.
+SessionTransport = Literal["query", "stream"]
 
 
 def _drop_missing(params: dict) -> dict:
@@ -468,6 +471,7 @@ class SessionsApi(_AgentApiBase):
         deployment_id: str,
         source: Sequence[str | dict] | None = None,
         sink: str | dict | None = None,
+        transport: SessionTransport | None = None,
     ) -> dict:
         """Opens a session on a `ready` deployment and returns its metadata.
 
@@ -475,10 +479,15 @@ class SessionsApi(_AgentApiBase):
         a file ID or a data ref dict, e.g. {"type": "file", "id": "file_abc123",
         "format": "csv"}. By default the agent writes one output per input; pass sink
         to direct all output to a single ref. A serving session takes no source or
-        sink: call wait_until_running, then send it requests with query.
+        sink: call wait_until_running, then send it requests with query. Pass
+        transport="stream" to reach a serving session over a WebSocket with connect
+        instead; the deployment's `transports` lists what it supports, and `query`
+        is the default.
         """
         api_endpoint = self._get_endpoint(self.api_endpoint, "agents/sessions")
         payload: dict = {"deployment_id": deployment_id}
+        if transport is not None:
+            payload["transport"] = transport
         if source is not None or sink is not None:
             connectors: dict = {"source": [_as_data_ref(ref) for ref in source or []]}
             if sink is not None:
@@ -582,6 +591,53 @@ class SessionsApi(_AgentApiBase):
             logging.info(f"Session {session_id} answered {response.status_code}, retrying the query in {delay:.0f}s")
             time.sleep(delay)
             attempt += 1
+
+    def interpret(
+        self,
+        session_id: str,
+        request: dict,
+        max_wait_time_sec: float | None = None,
+        max_new_tokens: int | None = None,
+        temperature: float | None = None,
+        max_retries: int = 3,
+    ) -> dict:
+        """Sends one detection to a `running` interpretation agent session and returns its interpretation.
+
+        request is a detection document: one built with detection_request, or one a
+        detection agent captured, sent unchanged. The answer's `response.data` holds the
+        interpretation's `text` and `usage`, with the document's `id` and `origin`.
+        max_wait_time_sec can only lower the agent's own time budget; max_new_tokens and
+        temperature override the agent's for this detection. Retries and errors are as
+        for query; a detection the agent cannot read is refused with a 400 ApiError.
+        """
+        payload = {"request": request}
+        payload.update(
+            _drop_missing(
+                {
+                    "max_wait_time_sec": max_wait_time_sec,
+                    "max_new_tokens": max_new_tokens,
+                    "temperature": temperature,
+                }
+            )
+        )
+        return self.query(session_id, payload, max_retries=max_retries)
+
+    def connect(self, session_id: str, observe: bool = False) -> SessionStream:
+        """Opens a WebSocket to a `running` stream session and returns it.
+
+        Frames sent go to the session's source; frames its sink produces come back.
+        One producer is attached at a time; pass observe=True to only receive. Raises
+        an ApiError, with status_code and the error code, when the server refuses:
+        e.g. a 409 `wrong_transport` for a session created without transport="stream",
+        `session_not_running`, or `producer_attached` while another producer is
+        connected, or a 503 `node_at_capacity` or `unavailable`, which are worth
+        retrying. Closing the stream leaves the session running; cancel it to end it.
+        """
+        api_endpoint = self._get_endpoint(self.api_endpoint, f"agents/sessions/{session_id}/connect")
+        url = "ws" + api_endpoint[len("http") :] if api_endpoint.startswith("http") else api_endpoint
+        if observe:
+            url += "?role=observe"
+        return open_session_stream(url, dict(self.auth_headers), timeout_sec=self.request_timeout_sec)
 
 
 class EvalsApi(_AgentApiBase):

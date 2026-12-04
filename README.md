@@ -146,6 +146,43 @@ answer = client.agents.sessions.query(session["id"], {"query": "...", "events": 
 ```
 `query` sends the request again, with a backoff, while the agent is busy or still starting.
 
+A serving deployment whose `transports` include `stream` can also be reached over a WebSocket.
+Frames you send go to the agent's source as written; frames its sink produces come back.
+```python
+session = client.agents.sessions.create(serving["id"], transport="stream")
+session = client.agents.sessions.wait_until_running(session["id"])
+
+with client.agents.sessions.connect(session["id"]) as stream:
+    stream.send({"events": [...]})  # a dict is sent as JSON text; str and bytes as written
+    for frame in stream:
+        print(frame)
+print(stream.close_code, stream.close_reason)
+```
+Pass `observe=True` to `connect` to only receive. Closing the stream leaves the session running.
+
+A serving session of the `interpretation-agent` blueprint explains detections. A detection is a
+detection agent's verdict on a window of sensor data, with the states it tells apart and reference
+windows of some of them. Build one with `detection_request`, or send one a capture agent wrote unchanged.
+```python
+from archetypeai import columnar_records, detection_request
+
+request = detection_request(
+    "anomaly",
+    columnar_records(timestamps_ms, {"DV_pressure": dv_pressure, "Motor_current": motor_current}),
+    {
+        "anomaly": "An hour unlike most: DV_pressure's level is far higher than usual.",
+        "normal": "The usual hour: DV_pressure stays at zero whenever Motor_current shows the compressor loaded.",
+    },
+    contributing_channels=["DV_pressure"],
+    references={"normal": columnar_records(typical_timestamps_ms, {"DV_pressure": ..., "Motor_current": ...})},
+    background_state="normal",
+    sensor_metadata={"DV_pressure": {"measures": "air dryer discharge pressure", "units": "bar"}},
+    id="hour-42",
+)
+answer = client.agents.sessions.interpret(session["id"], request, max_new_tokens=512)
+print(answer["response"]["data"]["text"])  # `data` also echoes the request's `id` and `origin`
+```
+
 Delete in reverse order, because each resource blocks deleting the one it runs on:
 1. Cancel and delete the sessions.
 2. Stop and delete the deployment.
@@ -179,6 +216,28 @@ with its `anomaly_score` and `predicted_label`. A score over 1.5 is labeled `ano
 has no serving deployment yet.
 ```bash
 python -m examples.agents.agent_od --api_key=<YOUR_API_KEY>
+```
+
+`agent_interpretation.py` chains `od` and the `interpretation-agent` blueprint on the same
+MetroPT-3 file. It runs `od` as `batch`, then picks the top-scoring hour and a typical hour on
+your computer. It measures which channels stand out in the top hour against the usual hour,
+as a robust z. It then serves `interpretation-agent` and asks it to explain the top hour against
+the typical one, with what stands out and what each channel measures. The data comes from the
+MetroPT-3 dataset under CC BY 4.0; `example_data/od_metropt/README.md` gives its source and
+attribution:
+```bash
+python -m examples.agents.agent_interpretation --api_key=<YOUR_API_KEY>
+```
+
+`agent_omega_embeddings.py` runs the canonical `omega-embeddings` blueprint (the Omega encoder)
+as `batch` on the sample drilling log. It slides a window of `--window_size` rows over the file
+and advances it by `--step_size` rows. Both default to 1024, Omega's native window. The session
+writes one JSONL file with one row per window. Each row has the window's `start_timestamp` and
+`finish_timestamp`, and a 768-value embedding for each data column. The example downloads that
+file with `client.files.local.download` and logs each window. Pass `--verbose` to print the
+embeddings. Only full windows are emitted, so a file shorter than one window has no embeddings.
+```bash
+python -m examples.agents.agent_omega_embeddings --api_key=<YOUR_API_KEY>
 ```
 
 ### Lens Examples (Deprecated)
