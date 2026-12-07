@@ -17,7 +17,7 @@ def client() -> ArchetypeAI:
     if api_key is None or api_endpoint is None:
         pytest.skip("Client is not initialized!")
 
-    client = ArchetypeAI(api_key, api_endpoint=api_endpoint, request_timeout_sec=30)
+    client = ArchetypeAI(api_key, api_endpoint=api_endpoint, request_timeout_sec=130)
 
     return client
 

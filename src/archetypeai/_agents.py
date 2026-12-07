@@ -8,7 +8,7 @@ from typing import Literal
 
 import requests
 
-from archetypeai._base import ApiBase
+from archetypeai._base import ApiBase, connect_timeout_sec
 from archetypeai._common import DEFAULT_CLIENT, safely_extract_response_data
 from archetypeai._errors import ApiError
 from archetypeai._session_stream import SessionStream, open_session_stream
@@ -21,8 +21,6 @@ TERMINAL_DEPLOYMENT_STATUSES = ("ready", "stopped", "failed")
 TERMINAL_PACKAGE_STATUSES = ("ready", "failed")
 # Query statuses that mean "busy or not ready yet, send the same query again later".
 RETRYABLE_QUERY_STATUSES = (429, 503)
-# Upper bound on one wait between query attempts, whatever Retry-After asks for.
-MAX_QUERY_RETRY_DELAY_SEC = 30.0
 
 # Where a package runs. `edge` is not available yet.
 PackageTarget = Literal["platform", "edge"]
@@ -64,15 +62,6 @@ def _as_example(example: str | dict) -> dict:
     return example
 
 
-def _retry_after_sec(response: requests.Response, default: float) -> float:
-    """Reads a Retry-After header given in seconds, falling back to default when absent or not a number."""
-    try:
-        delay = float(response.headers.get("Retry-After", default))
-    except ValueError:
-        delay = default
-    return min(max(delay, 0.0), MAX_QUERY_RETRY_DELAY_SEC)
-
-
 def _wait_until_terminal(
     get_resource,
     resource_id: str,
@@ -110,8 +99,8 @@ def _wait_until_terminal(
 class _AgentApiBase(ApiBase):
     """Shared helpers for the agent API modules."""
 
-    def __init__(self, api_key: str, api_endpoint: str, client: str = DEFAULT_CLIENT) -> None:
-        super().__init__(api_key, api_endpoint, client=client)
+    def __init__(self, api_key: str, api_endpoint: str, client: str = DEFAULT_CLIENT, **options) -> None:
+        super().__init__(api_key, api_endpoint, client=client, **options)
         # 202 Accepted when launching an agent run; 204 No Content on deletes.
         self.valid_response_codes = (200, 201, 202, 204)
 
@@ -121,18 +110,20 @@ class _AgentApiBase(ApiBase):
         return self.requests_post(api_endpoint, data_payload=json.dumps(data), additional_headers=headers)
 
     def patch_json(self, api_endpoint: str, data: dict) -> dict:
-        """PATCHes a JSON payload, with the same retries and error handling as the other requests."""
+        """PATCHes a JSON payload, with the same retries and error handling as the other requests.
 
-        def patch() -> tuple[int, dict]:
-            response = requests.patch(
+        A PATCH sets the fields it is given, so sending it twice is safe and it is retried like a GET.
+        """
+
+        def patch() -> requests.Response:
+            return requests.patch(
                 api_endpoint,
                 data=json.dumps(data),
                 headers={**self.auth_headers, "Content-Type": "application/json"},
                 timeout=self.request_timeout_sec,
             )
-            return response.status_code, safely_extract_response_data(response)
 
-        return self._execute_request(request_func=patch, request_args={})
+        return self._execute_request(request_func=patch, request_args={}, idempotent=True)
 
 
 class BlueprintsApi(_AgentApiBase):
@@ -572,25 +563,26 @@ class SessionsApi(_AgentApiBase):
         payload is whatever the agent's blueprint accepts, and the answer's `response`
         is whatever the blueprint produces. When the agent is busy (429) or not ready
         yet (503), the query is sent again up to max_retries times, waiting as long as
-        the server's Retry-After asks, or 1s, 2s, 4s, ... without one. Every other
-        error raises an ApiError at once: a 504 means the agent ran out of time, and
-        sending the same query again would run it again.
+        the server's Retry-After asks (at most 30s), or about 1s, 2s, 4s, ... without
+        one. Every other error raises an ApiError, with its status_code, at once: a 504
+        means the agent ran out of time, and sending the same query again would run it
+        again. A read timeout raises an ApiConnectionError for the same reason.
         """
         api_endpoint = self._get_endpoint(self.api_endpoint, f"agents/sessions/{session_id}/query")
         headers = {**self.auth_headers, "Content-Type": "application/json"}
-        attempt = 0
-        while True:
-            response = requests.post(
+
+        def send() -> requests.Response:
+            return requests.post(
                 api_endpoint, data=json.dumps(payload), headers=headers, timeout=self.request_timeout_sec
             )
-            if response.status_code == 200:
-                return safely_extract_response_data(response)
-            if response.status_code not in RETRYABLE_QUERY_STATUSES or attempt >= max_retries:
-                raise ApiError(safely_extract_response_data(response))
-            delay = _retry_after_sec(response, default=float(2**attempt))
-            logging.info(f"Session {session_id} answered {response.status_code}, retrying the query in {delay:.0f}s")
-            time.sleep(delay)
-            attempt += 1
+
+        response = self._send(
+            send,
+            idempotent=False,
+            max_attempts=max_retries + 1,
+            retry_statuses=frozenset(RETRYABLE_QUERY_STATUSES),
+        )
+        return safely_extract_response_data(response)
 
     def interpret(
         self,
@@ -637,7 +629,9 @@ class SessionsApi(_AgentApiBase):
         url = "ws" + api_endpoint[len("http") :] if api_endpoint.startswith("http") else api_endpoint
         if observe:
             url += "?role=observe"
-        return open_session_stream(url, dict(self.auth_headers), timeout_sec=self.request_timeout_sec)
+        return open_session_stream(
+            url, dict(self.auth_headers), timeout_sec=connect_timeout_sec(self.request_timeout_sec)
+        )
 
 
 class EvalsApi(_AgentApiBase):
@@ -935,14 +929,14 @@ class AgentsApi(ApiBase):
     evals: EvalsApi
     optimizations: OptimizationsApi
 
-    def __init__(self, api_key: str, api_endpoint: str, client: str = DEFAULT_CLIENT) -> None:
-        super().__init__(api_key, api_endpoint, client=client)
-        self.blueprints = BlueprintsApi(api_key, api_endpoint, client=client)
-        self.packages = PackagesApi(api_key, api_endpoint, client=client)
-        self.deployments = DeploymentsApi(api_key, api_endpoint, client=client)
-        self.sessions = SessionsApi(api_key, api_endpoint, client=client)
-        self.evals = EvalsApi(api_key, api_endpoint, client=client)
-        self.optimizations = OptimizationsApi(api_key, api_endpoint, client=client)
+    def __init__(self, api_key: str, api_endpoint: str, client: str = DEFAULT_CLIENT, **options) -> None:
+        super().__init__(api_key, api_endpoint, client=client, **options)
+        self.blueprints = BlueprintsApi(api_key, api_endpoint, client=client, **options)
+        self.packages = PackagesApi(api_key, api_endpoint, client=client, **options)
+        self.deployments = DeploymentsApi(api_key, api_endpoint, client=client, **options)
+        self.sessions = SessionsApi(api_key, api_endpoint, client=client, **options)
+        self.evals = EvalsApi(api_key, api_endpoint, client=client, **options)
+        self.optimizations = OptimizationsApi(api_key, api_endpoint, client=client, **options)
 
     def get_node_registry(self) -> dict:
         """Gets the registry of connector and processing nodes available to blueprints."""

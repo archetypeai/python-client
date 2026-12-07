@@ -2,6 +2,8 @@ import json
 from unittest import mock
 
 import pytest
+import requests
+from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 from archetypeai import ArchetypeAI, columnar_records, detection_request
 from archetypeai._errors import ApiError
@@ -51,6 +53,58 @@ def test_get_file_type_parquet():
     assert files.get_file_type("DATA.PARQUET") == "application/vnd.apache.parquet"
     with pytest.raises(ValueError, match="Unsupported file type: .bin"):
         files.get_file_type("x.bin")
+
+
+def test_get_file_type_documents_and_graphics():
+    files = ArchetypeAI("fake_api_key").files.local
+    assert files.get_file_type("report.md") == "text/markdown"
+    assert files.get_file_type("README.markdown") == "text/markdown"
+    assert files.get_file_type("page.html") == "text/html"
+    assert files.get_file_type("PAGE.HTM") == "text/html"
+    assert files.get_file_type("chart.svg") == "image/svg+xml"
+    assert files.get_file_type("anim.gif") == "image/gif"
+    assert files.get_file_type("doc.pdf") == "application/pdf"
+
+
+def test_get_file_type_tsv():
+    files = ArchetypeAI("fake_api_key").files.local
+    assert files.get_file_type("data.tsv") == "text/tab-separated-values"
+    assert files.get_file_type("DATA.TSV") == "text/tab-separated-values"
+
+
+def test_get_file_type_ndjson():
+    files = ArchetypeAI("fake_api_key").files.local
+    assert files.get_file_type("events.ndjson") == "application/x-ndjson"
+    assert files.get_file_type("EVENTS.NDJSON") == "application/x-ndjson"
+
+
+# Every extension the platform accepts for upload.
+PLATFORM_EXTENSIONS = [
+    "jpg",
+    "jpeg",
+    "png",
+    "csv",
+    "tsv",
+    "jsonl",
+    "ndjson",
+    "json",
+    "mp4",
+    "txt",
+    "parquet",
+    "md",
+    "markdown",
+    "html",
+    "htm",
+    "svg",
+    "gif",
+    "pdf",
+]
+
+
+@pytest.mark.parametrize("ext", PLATFORM_EXTENSIONS)
+def test_get_file_type_accepts_all_platform_types(ext):
+    files = ArchetypeAI("fake_api_key").files.local
+    assert files.get_file_type(f"file.{ext}")
 
 
 def test_client_lens_deprecated():
@@ -309,16 +363,13 @@ def test_sessions_query_returns_answer():
     assert post.call_args.kwargs["data"] == '{"query": "hi"}'
 
 
-def test_sessions_query_retries_busy_agent_after_retry_after():
+def test_sessions_query_retries_busy_agent_after_retry_after(no_wait):
     sessions = _agents_client().agents.sessions
     responses = [_response(429, {}, {"Retry-After": "3"}), _response(503, {}), _response(200, {"status": "completed"})]
-    with (
-        mock.patch("archetypeai._agents.requests.post", side_effect=responses) as post,
-        mock.patch("archetypeai._agents.time.sleep") as sleep,
-    ):
+    with mock.patch("archetypeai._agents.requests.post", side_effect=responses) as post:
         assert sessions.query("ses_1", {})["status"] == "completed"
     assert post.call_count == 3
-    assert [c.args[0] for c in sleep.call_args_list] == [3.0, 2.0]
+    assert _sleeps(no_wait) == [3.0, 2.0]
 
 
 def test_sessions_query_gives_up_after_max_retries():
@@ -326,7 +377,7 @@ def test_sessions_query_gives_up_after_max_retries():
     unavailable = _response(503, {"errors": [{"code": "unavailable"}]})
     with (
         mock.patch("archetypeai._agents.requests.post", return_value=unavailable) as post,
-        mock.patch("archetypeai._agents.time.sleep"),
+        mock.patch("archetypeai._base.time.sleep"),
         pytest.raises(ApiError) as error,
     ):
         sessions.query("ses_1", {}, max_retries=2)
@@ -401,7 +452,7 @@ def test_sessions_interpret_retries_a_busy_agent():
     responses = [_response(429, {}), _response(200, {"status": "completed"})]
     with (
         mock.patch("archetypeai._agents.requests.post", side_effect=responses) as post,
-        mock.patch("archetypeai._agents.time.sleep"),
+        mock.patch("archetypeai._base.time.sleep"),
     ):
         assert sessions.interpret("ses_1", _captured_detection())["status"] == "completed"
     assert post.call_count == 2
@@ -497,3 +548,321 @@ def test_detection_request_includes_optional_fields():
             "background_state": "normal",
         },
     }
+
+
+# Request errors, retries and timeouts.
+
+
+def _non_json_response(status: int, text: str) -> mock.MagicMock:
+    response = mock.MagicMock(status_code=status, headers={}, text=text)
+    response.json.side_effect = ValueError("not JSON")
+    return response
+
+
+def _never_sent_error() -> requests.ConnectionError:
+    refused = NewConnectionError(None, "Failed to establish a new connection: [Errno 61] Connection refused")
+    return requests.ConnectionError(MaxRetryError(None, "/api/projects", refused))
+
+
+def _sleeps(sleep: mock.MagicMock) -> list[float]:
+    return [c.args[0] for c in sleep.call_args_list]
+
+
+@pytest.fixture
+def no_wait():
+    """Patches out the waits between attempts and their jitter, and yields the sleep mock."""
+    with mock.patch("time.sleep") as sleep, mock.patch("random.uniform", return_value=0.0):
+        yield sleep
+
+
+def test_error_404_carries_status_and_code():
+    body = {"errors": [{"code": "not_found", "message": "Session not found", "error_uid": "err-1"}]}
+    with (
+        mock.patch("archetypeai._base.requests.get", return_value=_response(404, body)) as get,
+        pytest.raises(ApiError) as error,
+    ):
+        _agents_client().agents.sessions.get("ses_1")
+    assert error.value.status_code == 404
+    assert error.value.code == "not_found"
+    assert error.value.error_uid == "err-1"
+    assert get.call_count == 1
+
+
+def test_error_422_raises_api_error_without_retry(no_wait):
+    invalid = _response(422, {"errors": [{"code": "invalid_request"}]})
+    with (
+        mock.patch("archetypeai._base.requests.get", return_value=invalid) as get,
+        pytest.raises(ApiError) as error,
+    ):
+        _agents_client().agents.sessions.get("ses_1")
+    assert error.value.status_code == 422
+    assert get.call_count == 1
+
+
+def test_error_409_not_retried(no_wait):
+    conflict = _response(409, {"errors": [{"code": "already_ended"}]})
+    with (
+        mock.patch("archetypeai._base.requests.post", return_value=conflict) as post,
+        pytest.raises(ApiError) as error,
+    ):
+        _agents_client().agents.sessions.cancel("ses_1")
+    assert error.value.status_code == 409
+    assert post.call_count == 1
+
+
+def test_error_non_json_body_kept(no_wait):
+    client = ArchetypeAI("fake_api_key", api_endpoint="https://platform.example.com/api", num_retries=1)
+    bad_gateway = _non_json_response(502, "upstream connect error or disconnect/reset before headers")
+    with mock.patch("archetypeai._base.requests.get", return_value=bad_gateway), pytest.raises(ApiError) as error:
+        client.agents.sessions.get("ses_1")
+    assert error.value.status_code == 502
+    assert "upstream connect error" in str(error.value)
+
+
+def test_error_after_exhausted_retries_is_api_error_and_value_error(no_wait):
+    unavailable = _response(503, {"errors": [{"code": "unavailable"}]})
+    with (
+        mock.patch("archetypeai._base.requests.get", return_value=unavailable) as get,
+        pytest.raises(ApiError) as error,
+    ):
+        _agents_client().agents.sessions.get("ses_1")
+    assert get.call_count == 3
+    assert error.value.status_code == 503
+    assert isinstance(error.value, ValueError)
+
+
+def test_patch_error_carries_status(no_wait):
+    conflict = _response(409, {"errors": [{"code": "name_taken"}]})
+    with (
+        mock.patch("archetypeai._agents.requests.patch", return_value=conflict) as patch,
+        pytest.raises(ApiError) as error,
+    ):
+        _agents_client().projects.update("prj_1", name="Taken")
+    assert error.value.status_code == 409
+    assert patch.call_count == 1
+
+
+def test_query_error_carries_status(no_wait):
+    timeout = _response(504, {"errors": [{"code": "query_timeout"}]})
+    with mock.patch("archetypeai._agents.requests.post", return_value=timeout), pytest.raises(ApiError) as error:
+        _agents_client().agents.sessions.query("ses_1", {})
+    assert error.value.status_code == 504
+    assert error.value.may_have_succeeded is True
+
+
+def test_download_404_raises_api_error(tmp_path):
+    not_found = _response(404, {"errors": [{"code": "not_found"}]})
+    files = _agents_client().files.local
+    with mock.patch("archetypeai._base.requests.get", return_value=not_found), pytest.raises(ApiError) as error:
+        files.download("missing.csv", str(tmp_path / "missing.csv"))
+    assert error.value.status_code == 404
+    assert not (tmp_path / "missing.csv").exists()
+
+
+def test_post_not_retried_on_500_and_may_have_succeeded(no_wait):
+    internal = _response(500, {"errors": [{"code": "internal"}]})
+    with (
+        mock.patch("archetypeai._base.requests.post", return_value=internal) as post,
+        pytest.raises(ApiError) as error,
+    ):
+        _agents_client().projects.create("vibration")
+    assert post.call_count == 1
+    assert error.value.status_code == 500
+    assert error.value.may_have_succeeded is True
+    assert "may have been applied" in str(error.value)
+
+
+def test_post_not_retried_on_429_without_retry_after(no_wait):
+    quota = _response(429, {"errors": [{"code": "session_limit_reached"}]})
+    with (
+        mock.patch("archetypeai._base.requests.post", return_value=quota) as post,
+        pytest.raises(ApiError) as error,
+    ):
+        _agents_client().agents.sessions.create("dpl_1")
+    assert post.call_count == 1
+    assert error.value.status_code == 429
+    assert error.value.may_have_succeeded is False
+
+
+def test_post_retried_on_503_with_retry_after(no_wait):
+    responses = [
+        _response(503, {"errors": [{"code": "draining"}]}, {"Retry-After": "2"}),
+        _response(201, {"id": "prj_1"}),
+    ]
+    with mock.patch("archetypeai._base.requests.post", side_effect=responses) as post:
+        assert _agents_client().projects.create("vibration") == {"id": "prj_1"}
+    assert post.call_count == 2
+    assert _sleeps(no_wait) == [2.0]
+
+
+def test_post_refused_with_retry_after_until_last_attempt_did_not_succeed(no_wait):
+    draining = _response(503, {"errors": [{"code": "draining"}]}, {"Retry-After": "1"})
+    with (
+        mock.patch("archetypeai._base.requests.post", return_value=draining) as post,
+        pytest.raises(ApiError) as error,
+    ):
+        _agents_client().projects.create("vibration")
+    assert post.call_count == 3
+    assert error.value.may_have_succeeded is False
+
+
+def test_get_retried_on_502_with_backoff(no_wait):
+    responses = [_response(502, {}), _response(502, {}), _response(200, {"id": "ses_1"})]
+    with mock.patch("archetypeai._base.requests.get", side_effect=responses) as get:
+        assert _agents_client().agents.sessions.get("ses_1") == {"id": "ses_1"}
+    assert get.call_count == 3
+    assert _sleeps(no_wait) == [1.0, 2.0]
+
+
+def test_delete_retried_on_503(no_wait):
+    responses = [_response(503, {}), _response(204, {})]
+    with mock.patch("archetypeai._base.requests.delete", side_effect=responses) as delete:
+        _agents_client().agents.sessions.delete("ses_1")
+    assert delete.call_count == 2
+
+
+def test_idempotent_post_retried_on_500(no_wait):
+    from archetypeai._direct_upload import _generate_upload_urls
+
+    responses = [_response(500, {}), _response(200, {"parts": [{"part_number": 1, "url": "https://s3/1"}]})]
+    with mock.patch("archetypeai._base.requests.post", side_effect=responses) as post:
+        assert _generate_upload_urls(_agents_client().files.local, "upl_1", [1])["parts"][0]["part_number"] == 1
+    assert post.call_count == 2
+
+
+def test_retry_after_capped_at_30s(no_wait):
+    responses = [_response(429, {}, {"Retry-After": "120"}), _response(200, {"id": "ses_1"})]
+    with mock.patch("archetypeai._base.requests.get", side_effect=responses):
+        _agents_client().agents.sessions.get("ses_1")
+    assert _sleeps(no_wait) == [30.0]
+
+
+def test_client_forwards_options_to_sub_apis():
+    client = ArchetypeAI("fake_api_key", num_retries=7, request_timeout_sec=5)
+    apis = [
+        client,
+        client.files,
+        client.files.local,
+        client.projects,
+        client.agents,
+        client.agents.sessions,
+        client.agents.blueprints,
+    ]
+    assert [(api.num_retries, api.request_timeout_sec) for api in apis] == [(7, 5)] * len(apis)
+
+
+def test_get_and_delete_use_default_timeout():
+    sessions = _agents_client().agents.sessions
+    with (
+        mock.patch("archetypeai._base.requests.get", return_value=_ok_response()) as get,
+        mock.patch("archetypeai._base.requests.delete", return_value=_ok_response()) as delete,
+    ):
+        sessions.get("ses_1")
+        sessions.delete("ses_1")
+    assert get.call_args.kwargs.get("timeout") == (10, 130)
+    assert delete.call_args.kwargs.get("timeout") == (10, 130)
+
+
+def test_request_timeout_none_disables_timeout():
+    client = ArchetypeAI("fake_api_key", api_endpoint="https://platform.example.com/api", request_timeout_sec=None)
+    with mock.patch("archetypeai._base.requests.get", return_value=_ok_response()) as get:
+        client.agents.sessions.get("ses_1")
+    assert "timeout" in get.call_args.kwargs
+    assert get.call_args.kwargs["timeout"] is None
+
+
+def test_get_retries_read_timeout(no_wait):
+    effects = [requests.ReadTimeout("read timed out"), _response(200, {"id": "ses_1"})]
+    with mock.patch("archetypeai._base.requests.get", side_effect=effects) as get:
+        assert _agents_client().agents.sessions.get("ses_1") == {"id": "ses_1"}
+    assert get.call_count == 2
+
+
+@pytest.mark.parametrize("error", [_never_sent_error(), requests.ConnectTimeout("connect timed out")])
+def test_post_retries_connect_error_never_sent(no_wait, error):
+    with mock.patch("archetypeai._base.requests.post", side_effect=[error, _response(201, {"id": "prj_1"})]) as post:
+        assert _agents_client().projects.create("vibration") == {"id": "prj_1"}
+    assert post.call_count == 2
+
+
+def test_post_does_not_retry_read_timeout(no_wait):
+    with (
+        mock.patch("archetypeai._base.requests.post", side_effect=requests.ReadTimeout("read timed out")) as post,
+        pytest.raises(ApiError) as error,
+    ):
+        _agents_client().projects.create("vibration")
+    assert post.call_count == 1
+    assert type(error.value).__name__ == "ApiConnectionError"
+    assert isinstance(error.value.__cause__, requests.ReadTimeout)
+    assert error.value.may_have_succeeded is True
+
+
+def test_network_retries_exhausted_raises_api_connection_error(no_wait):
+    reset = requests.ConnectionError("Connection aborted.")
+    with mock.patch("archetypeai._base.requests.get", side_effect=reset) as get, pytest.raises(ApiError) as error:
+        _agents_client().agents.sessions.get("ses_1")
+    assert get.call_count == 3
+    assert type(error.value).__name__ == "ApiConnectionError"
+    assert error.value.status_code is None
+
+
+def test_ssl_error_not_retried(no_wait):
+    ssl_error = requests.exceptions.SSLError("certificate verify failed")
+    with mock.patch("archetypeai._base.requests.get", side_effect=ssl_error) as get, pytest.raises(ApiError):
+        _agents_client().agents.sessions.get("ses_1")
+    assert get.call_count == 1
+
+
+def _sparse_file(tmp_path, size_bytes: int) -> str:
+    path = tmp_path / "sensor.csv"
+    with open(path, "wb") as file_handle:
+        file_handle.truncate(size_bytes)
+    return str(path)
+
+
+def _patched_uploads(local):
+    return (
+        mock.patch.object(local, "_upload_file", return_value={"file_id": "sensor.csv"}),
+        mock.patch.object(local, "_upload_file_direct", return_value={"file_id": "sensor.csv"}),
+    )
+
+
+def test_upload_large_file_uses_direct_upload(tmp_path):
+    local = ArchetypeAI("fake_api_key").files.local
+    filename = _sparse_file(tmp_path, 513 * 1024**2)
+    standard_patch, direct_patch = _patched_uploads(local)
+    with standard_patch as standard, direct_patch as direct:
+        assert local.upload(filename) == {"file_id": "sensor.csv"}
+    standard.assert_not_called()
+    direct.assert_called_once()
+
+
+def test_upload_small_file_uses_standard_upload(tmp_path):
+    local = ArchetypeAI("fake_api_key").files.local
+    filename = _sparse_file(tmp_path, 1024)
+    standard_patch, direct_patch = _patched_uploads(local)
+    with standard_patch as standard, direct_patch as direct:
+        local.upload(filename)
+    standard.assert_called_once_with(filename)
+    direct.assert_not_called()
+
+
+def test_upload_large_file_forced_proxy_raises_hint(tmp_path):
+    local = ArchetypeAI("fake_api_key").files.local
+    filename = _sparse_file(tmp_path, 513 * 1024**2)
+    with (
+        mock.patch.object(local, "_upload_file", return_value={"file_id": "sensor.csv"}) as standard,
+        pytest.raises(ValueError, match="use_proxy=False"),
+    ):
+        local.upload(filename, use_proxy=True)
+    standard.assert_not_called()
+
+
+def test_upload_small_file_forced_direct_uses_direct_upload(tmp_path):
+    local = ArchetypeAI("fake_api_key").files.local
+    filename = _sparse_file(tmp_path, 1024)
+    standard_patch, direct_patch = _patched_uploads(local)
+    with standard_patch as standard, direct_patch as direct:
+        local.upload(filename, use_proxy=False)
+    standard.assert_not_called()
+    direct.assert_called_once()

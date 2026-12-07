@@ -17,6 +17,7 @@ _RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 _INITIAL_BACKOFF_SEC = 0.5
 _MAX_BACKOFF_SEC = 30.0
 
+
 # Used as `requests.put(url, data=reader)`. Under the hood, urllib3 calls
 # `reader.read(blocksize)` in a loop (blocksize defaults to 16 KiB — see
 # https://github.com/urllib3/urllib3/issues/3066), so at most one 16 KiB chunk
@@ -82,10 +83,12 @@ def _generate_upload_urls(api, upload_id, part_numbers):
     """Calls the regenerate upload URLs endpoint for the given part numbers."""
     payload = {"part_numbers": part_numbers}
     endpoint = api._get_endpoint(api.api_endpoint, "files/uploads", upload_id, "parts/urls")
+    # Reissuing URLs has no side effect, so the request is safe to send again.
     return api.requests_post(
         endpoint,
         data_payload=json.dumps(payload),
         additional_headers={"Content-Type": "application/json"},
+        idempotent=True,
     )
 
 
@@ -124,7 +127,7 @@ def _upload_part_with_retry(api, upload_id, part_info, filepath, max_retries=3, 
     """
     with FilePartReader(filepath, part_info["offset"], part_info["length"]) as reader:
         last_error = None
-        part_number = part_info['part_number']
+        part_number = part_info["part_number"]
         url = part_info["url"]
         has_refreshed = False
         attempt = 0
@@ -135,7 +138,7 @@ def _upload_part_with_retry(api, upload_id, part_info, filepath, max_retries=3, 
             # If it is a retry, apply backoff before retrying.
             if attempt > 0:
                 reader.reset()
-                backoff = min(_INITIAL_BACKOFF_SEC * (2 ** attempt), _MAX_BACKOFF_SEC)
+                backoff = min(_INITIAL_BACKOFF_SEC * (2**attempt), _MAX_BACKOFF_SEC)
                 jitter = random.uniform(0, backoff * 0.25)
                 if cancel_event is not None:
                     if cancel_event.wait(backoff + jitter):
@@ -179,9 +182,7 @@ def _upload_part_with_retry(api, upload_id, part_info, filepath, max_retries=3, 
                 continue
 
             if response.status_code in _RETRYABLE_STATUS_CODES:
-                logging.warning(
-                    f"Part {part_number}: got {response.status_code} on attempt {attempt + 1}, retrying..."
-                )
+                logging.warning(f"Part {part_number}: got {response.status_code} on attempt {attempt + 1}, retrying...")
                 last_error = ValueError(f"HTTP {response.status_code}: {response.text}")
                 attempt += 1
                 continue
@@ -189,9 +190,7 @@ def _upload_part_with_retry(api, upload_id, part_info, filepath, max_retries=3, 
             # Non-retryable error.
             response.raise_for_status()
 
-        raise ValueError(
-            f"Part {part_number} failed after {max_retries} attempts: {last_error}"
-        )
+        raise ValueError(f"Part {part_number} failed after {max_retries} attempts: {last_error}")
 
 
 def _initiate_upload(api, filepath, file_type, resume_if_started=False):
@@ -258,17 +257,27 @@ def _checkpoint_parts(api, upload_id, parts):
     try:
         payload = {"parts": parts}
         endpoint = api._get_endpoint(api.api_endpoint, "files/uploads", upload_id, "parts/checkpoint")
+        # A checkpoint overwrites the stored part tokens, so it is safe to send again.
         api.requests_post(
             endpoint,
             data_payload=json.dumps(payload),
             additional_headers={"Content-Type": "application/json"},
+            idempotent=True,
         )
     except Exception as exc:
         logging.warning(f"Checkpoint for upload {upload_id} failed: {exc}")
 
 
-def direct_upload(api, filepath, file_type, max_workers=8, on_progress=None, cancel_event=None,
-                  allow_resume=False, disable_checkpointing=False):
+def direct_upload(
+    api,
+    filepath,
+    file_type,
+    max_workers=8,
+    on_progress=None,
+    cancel_event=None,
+    allow_resume=False,
+    disable_checkpointing=False,
+):
     """Performs a direct-to-cloud upload using presigned URLs.
 
     Args:
@@ -335,8 +344,14 @@ def direct_upload(api, filepath, file_type, max_workers=8, on_progress=None, can
             with ThreadPoolExecutor(max_workers=min(max_workers, len(parts))) as executor:
                 futures = {
                     executor.submit(
-                        _upload_part_with_retry, api, upload_id, part, filepath, api.num_retries,
-                        cancel_event, api.request_timeout_sec,
+                        _upload_part_with_retry,
+                        api,
+                        upload_id,
+                        part,
+                        filepath,
+                        api.num_retries,
+                        cancel_event,
+                        api.request_timeout_sec,
                     ): part
                     for part in parts
                 }

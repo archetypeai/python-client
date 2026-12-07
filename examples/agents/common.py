@@ -48,7 +48,9 @@ def get_or_copy_blueprint(
     """
     try:
         existing = client.agents.blueprints.get(blueprint_key, project_id=project_id)
-    except ApiError:
+    except ApiError as error:
+        if error.status_code != 404:
+            raise
         existing = None
     replaced = existing is not None and _delete_if_stale(client, existing, project_id, reference, blueprint_key)
     if existing is not None and not replaced:
@@ -268,7 +270,9 @@ def get_or_upload_file(client: ArchetypeAI, filename: str) -> str:
     try:
         client.files.get_metadata(file_id=file_id)
         logging.info(f"Input file already on the platform: {file_id}")
-    except ApiError:
+    except ApiError as error:
+        if error.status_code != 404:
+            raise
         with tempfile.TemporaryDirectory() as scratch_dir:
             if filename.endswith(".gz"):
                 unpacked = os.path.join(scratch_dir, file_id)

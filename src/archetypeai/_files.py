@@ -1,4 +1,4 @@
-from typing import Iterator, Union
+from collections.abc import Iterator
 
 import logging
 import os
@@ -7,6 +7,10 @@ from requests_toolbelt import MultipartEncoder
 
 from archetypeai._base import ApiBase
 from archetypeai._common import DEFAULT_CLIENT
+
+# Largest file the standard upload sends. The platform caps one request at 512 MiB;
+# the 1 MiB margin covers the multipart framing.
+STANDARD_UPLOAD_MAX_BYTES = 511 * 1024 * 1024
 
 
 class FilesApiBase(ApiBase):
@@ -19,10 +23,10 @@ class FilesApiBase(ApiBase):
 
     def get_metadata(
         self,
-        limit: Union[int, None] = None,
-        after: Union[str, None] = None,
-        before: Union[str, None] = None,
-        file_id: Union[str, None] = None,
+        limit: int | None = None,
+        after: str | None = None,
+        before: str | None = None,
+        file_id: str | None = None,
     ) -> dict:
         """Gets one page of metadata about the files your org has uploaded to the Archetype AI platform.
 
@@ -43,7 +47,7 @@ class FilesApiBase(ApiBase):
 
     def iter_metadata(self, limit: int = 100) -> Iterator[dict]:
         """Yields the metadata of every file your org has uploaded, newest first, fetching `limit` files per request."""
-        after: Union[str, None] = None
+        after: str | None = None
         while True:
             page = self.get_metadata(limit=limit, after=after)
             yield from page["data"]
@@ -55,58 +59,96 @@ class FilesApiBase(ApiBase):
 class LocalFilesApi(FilesApiBase):
     """API for working with local files."""
 
-    def upload(self, filename: str, base64_data: Union[str, None] = None, use_proxy: bool = True,
-               max_workers: int = 8, on_progress=None, cancel_event=None,
-               allow_resume: bool = False, disable_checkpointing: bool = False) -> dict:
+    def upload(
+        self,
+        filename: str,
+        base64_data: str | None = None,
+        use_proxy: bool | None = None,
+        max_workers: int = 8,
+        on_progress=None,
+        cancel_event=None,
+        allow_resume: bool = False,
+        disable_checkpointing: bool = False,
+    ) -> dict:
         """Uploads a local file to the Archetype AI platform.
 
         Args:
             filename: Path to the local file to upload.
             base64_data: Optional base64-encoded file data. If provided, uploads via proxy.
-            use_proxy: If True (default), uploads through the platform proxy.
+            use_proxy: If None (default), uses the proxy for files up to 511 MiB and the
+                       direct upload above that. If True, uploads through the platform proxy,
+                       and raises ValueError for a file over 511 MiB.
                        If False, uploads directly to cloud storage using presigned URLs.
-            max_workers: Maximum number of concurrent part upload threads (only used with use_proxy=False).
-            on_progress: Optional callback called after each part completes (only used with use_proxy=False).
+                       The arguments below apply only to the direct upload.
+            max_workers: Maximum number of concurrent part upload threads.
+            on_progress: Optional callback called after each part completes.
                          Signature: on_progress(completed_parts, total_parts, completed_bytes, total_bytes).
                          If ``allow_resume`` is True and the server resumes an existing upload,
                          the callback is also invoked once right away with the counts of parts
                          and bytes already uploaded in a previous session.
-            cancel_event: Optional threading.Event that can be set to cancel the upload
-                          (only used with use_proxy=False).
+            cancel_event: Optional threading.Event that can be set to cancel the upload.
             allow_resume: If True, a matching in-progress upload (same filename, file_type
                           and size) is reused on the server, and parts already checkpointed
-                          are skipped. Defaults to False. Only used with use_proxy=False.
+                          are skipped. Defaults to False.
             disable_checkpointing: If True, parts are not checkpointed after each successful
-                                   upload. Defaults to False. Only used with use_proxy=False.
+                                   upload. Defaults to False.
         """
         if base64_data is not None:
-            if not use_proxy:
-                logging.warning("Base64 upload is currently only supported by proxy uploads but `use_proxy=False` was provided; defaulting to using the proxy")
+            if use_proxy is False:
+                logging.warning(
+                    "Base64 upload is currently only supported by proxy uploads but `use_proxy=False` was provided; defaulting to using the proxy"
+                )
             response = self._upload_base64_data(filename, base64_data)
-        elif use_proxy:
+        elif self._uses_proxy(filename, use_proxy):
             response = self._upload_file(filename)
         else:
             response = self._upload_file_direct(
-                filename, max_workers, on_progress, cancel_event,
-                allow_resume=allow_resume, disable_checkpointing=disable_checkpointing,
+                filename,
+                max_workers,
+                on_progress,
+                cancel_event,
+                allow_resume=allow_resume,
+                disable_checkpointing=disable_checkpointing,
             )
         assert "file_id" in response, response
         return response
+
+    @staticmethod
+    def _uses_proxy(filename: str, use_proxy: bool | None) -> bool:
+        if use_proxy is False:
+            return False
+        size = os.path.getsize(filename)
+        if size <= STANDARD_UPLOAD_MAX_BYTES:
+            return True
+        if use_proxy:
+            raise ValueError(
+                f"{filename} is {size} bytes, over the {STANDARD_UPLOAD_MAX_BYTES} byte limit of proxy uploads. "
+                "Pass use_proxy=False, or leave use_proxy unset, to upload it directly."
+            )
+        return False
 
     def _upload_file(self, filename: str) -> dict:
         api_endpoint = self._get_endpoint(self.api_endpoint, "files")
         with open(filename, "rb") as file_handle:
             encoder = MultipartEncoder(
-                {"file": (os.path.basename(filename), file_handle.read(), self.get_file_type(filename))})
+                {"file": (os.path.basename(filename), file_handle.read(), self.get_file_type(filename))}
+            )
             response_data = self.requests_post(
                 api_endpoint, data_payload=encoder, additional_headers={"Content-Type": encoder.content_type}
             )
             return response_data
 
-    def _upload_file_direct(self, filename: str, max_workers: int = 8,
-                            on_progress=None, cancel_event=None,
-                            allow_resume: bool = False, disable_checkpointing: bool = False) -> dict:
+    def _upload_file_direct(
+        self,
+        filename: str,
+        max_workers: int = 8,
+        on_progress=None,
+        cancel_event=None,
+        allow_resume: bool = False,
+        disable_checkpointing: bool = False,
+    ) -> dict:
         from archetypeai._direct_upload import direct_upload
+
         return direct_upload(
             api=self,
             filepath=filename,
@@ -120,8 +162,7 @@ class LocalFilesApi(FilesApiBase):
 
     def _upload_base64_data(self, filename: str, base64_data: str) -> dict:
         api_endpoint = self._get_endpoint(self.api_endpoint, "files/base64")
-        encoder = MultipartEncoder(
-            {"file": (os.path.basename(filename), base64_data, self.get_file_type(filename))})
+        encoder = MultipartEncoder({"file": (os.path.basename(filename), base64_data, self.get_file_type(filename))})
         response_data = self.requests_post(
             api_endpoint, data_payload=encoder, additional_headers={"Content-Type": encoder.content_type}
         )
@@ -133,7 +174,10 @@ class LocalFilesApi(FilesApiBase):
         return self.requests_delete(api_endpoint)
 
     def download(self, filename: str, local_filename: str = "") -> bool:
-        """Downloads a file that was previously uploaded to the Archetype AI platform."""
+        """Downloads a file that was previously uploaded to the Archetype AI platform.
+
+        Raises an ApiError, with its status_code (e.g. 404), when the platform refuses.
+        """
         api_endpoint = self._get_endpoint(self.api_endpoint, f"files/download/{filename}")
         # If the local filename is not set then download the file using the remote filename.
         if local_filename == "":
@@ -142,7 +186,7 @@ class LocalFilesApi(FilesApiBase):
         success = response.status_code == 200
         if success:
             with open(local_filename, "wb") as file_handle:
-                    file_handle.write(response.content)
+                file_handle.write(response.content)
         return success
 
 
@@ -151,6 +195,6 @@ class FilesApi(FilesApiBase):
 
     local: LocalFilesApi
 
-    def __init__(self, api_key: str, api_endpoint: str, client: str = DEFAULT_CLIENT) -> None:
-        super().__init__(api_key, api_endpoint, client=client)
-        self.local = LocalFilesApi(api_key, api_endpoint, client=client)
+    def __init__(self, api_key: str, api_endpoint: str, client: str = DEFAULT_CLIENT, **options) -> None:
+        super().__init__(api_key, api_endpoint, client=client, **options)
+        self.local = LocalFilesApi(api_key, api_endpoint, client=client, **options)

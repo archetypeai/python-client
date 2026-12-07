@@ -109,3 +109,21 @@ def test_get_or_copy_blueprint_says_the_stale_copy_is_gone_when_the_recopy_fails
     with caplog.at_level("ERROR"), pytest.raises(ApiError):
         _get_or_copy(client)
     assert "od-w360-example" in caplog.text and "deleted" in caplog.text
+
+
+def test_get_or_copy_blueprint_raises_when_the_lookup_fails():
+    client = _client(copy=None)
+    client.agents.blueprints.get.side_effect = ApiError({"errors": [{"code": "unavailable"}]}, status_code=503)
+    with pytest.raises(ApiError):
+        _get_or_copy(client)
+    client.agents.blueprints.copy.assert_not_called()
+
+
+def test_get_or_upload_file_raises_when_the_lookup_fails(tmp_path):
+    client = mock.MagicMock()
+    client.files.get_metadata.side_effect = ApiError({"errors": [{"code": "unavailable"}]}, status_code=503)
+    data = tmp_path / "input.csv"
+    data.write_text("timestamp,x\n0,1\n")
+    with pytest.raises(ApiError):
+        common.get_or_upload_file(client, str(data))
+    client.files.local.upload.assert_not_called()
