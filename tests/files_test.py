@@ -1,16 +1,16 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import pytest
 
-from archetypeai import ArchetypeAI, ApiError
+from archetypeai import ArchetypeAI
 
 from helpers import generate_file, generate_sparse_file, validate_files_match
 
 
-def generate_and_upload_file(client: ArchetypeAI, tmp_path: Path, filename: str, file_contents: Any) -> Optional[Path]:
+def generate_and_upload_file(client: ArchetypeAI, tmp_path: Path, filename: str, file_contents: Any) -> Path | None:
     """Generates a test file, uploads it, and returns the local path if successful."""
     filename = generate_file(tmp_path, filename, file_contents)
     response_data = client.files.local.upload(filename)
@@ -70,15 +70,14 @@ def test_file_upload_invalid_type_fails(client: ArchetypeAI, tmp_path: Path):
         client.files.local.upload(filename)
 
 
-def test_file_upload_xl_file_fails(client: ArchetypeAI, tmp_path: Path):
-    file_size_bytes = 600 * 1024**2 # 600 MB, which is above the 512 MB data service body limit
-    filename = generate_sparse_file(tmp_path, "xl_file.txt", file_size_bytes)
+def test_file_upload_xl_file_uses_direct_upload(client: ArchetypeAI, tmp_path: Path, uploaded_files: list[str]):
+    file_id = "xl_file.txt"
+    file_size_bytes = 600 * 1024**2  # 600 MB, which is above the 512 MB standard upload limit
+    filename = generate_sparse_file(tmp_path, file_id, file_size_bytes)
 
-    with pytest.raises(ApiError) as excinfo:
-        client.files.local.upload(filename)
-    api_error = excinfo.value
-    assert api_error.validate_error_code_exists("request_entity_too_large") is True
-    assert api_error.validate_error_count(1)
+    response_data = client.files.local.upload(filename)
+    uploaded_files.append(file_id)
+    assert response_data["file_id"] == file_id
 
 
 def test_file_download_txt_successful(client: ArchetypeAI, tmp_path: Path):
@@ -157,6 +156,7 @@ def test_file_delete_json_successful(client: ArchetypeAI, tmp_path: Path):
 
     response_data = client.files.local.delete(file_id)
     assert response_data["is_valid"] is True
+
 
 def test_file_delete_csv_successful(client: ArchetypeAI, tmp_path: Path):
     file_id = "example.csv"
